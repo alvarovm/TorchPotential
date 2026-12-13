@@ -25,6 +25,7 @@ from torchpotential.utils.utilities import batch_errors
 log = logging.getLogger(__name__)
 
 ENV_WORKER_TIMEOUT = "TORCHPOTENTIAL_WORKER_TIMEOUT"
+ENV_XPU_MEMORY_DEBUG = "TORCHPOTENTIAL_XPU_MEMORY_DEBUG"
 _POLL_INTERVAL = 0.5
 
 
@@ -33,7 +34,38 @@ class WorkerError(RuntimeError):
     so that ``utils.device.is_oom_error`` recognises them."""
 
 
-def evaluate_batches(tensorpot, x, items):
+def _xpu_memory_debug(device):
+    return device.type == "xpu" and os.environ.get(ENV_XPU_MEMORY_DEBUG) == "1"
+
+
+def _device_memory(device):
+    """Return best-effort allocator and device state without synchronizing the accelerator."""
+    if device.type not in ("cuda", "xpu"):
+        return {}
+    import torch
+
+    accelerator = getattr(torch, device.type)
+    info = {}
+    for key, method in (
+        ("uuid", "get_device_properties"),
+        ("allocated_bytes", "memory_allocated"),
+        ("reserved_bytes", "memory_reserved"),
+        ("peak_allocated_bytes", "max_memory_allocated"),
+        ("peak_reserved_bytes", "max_memory_reserved"),
+        ("free_total", "mem_get_info"),
+    ):
+        try:
+            value = getattr(accelerator, method)(device)
+            if key == "free_total":
+                info["free_bytes"], info["total_bytes"] = value
+            else:
+                info[key] = getattr(value, "uuid", None) if key == "uuid" else value
+        except Exception as exc:
+            info[key + "_error"] = str(exc)
+    return info
+
+
+def evaluate_batches(tensorpot, x, items, *, rank=0, sample_memory=False):
     """Loss, gradient and per-batch errors of ``items`` at coefficients ``x``.
 
     ``items`` is a list of ``(global_index, numpy_batch, device_batch)``. Returns ``(loss, grad, errors)`` with
@@ -42,11 +74,28 @@ def evaluate_batches(tensorpot, x, items):
     tot_loss = 0.0
     tot_grad = 0
     errors = []
+    dev = tensorpot.device
+    debug_memory = sample_memory and _xpu_memory_debug(dev)
     for gi, nb, tb in items:
-        loss, grad, e, f = tensorpot.external_fit(x, tb)
-        tot_grad += grad.cpu().numpy()
-        tot_loss += float(loss)
-        errors.append((gi, batch_errors(nb, e.cpu().numpy(), f.cpu().numpy())))
+        before = _device_memory(dev) if debug_memory else None
+        phase = "loss_and_gradient"
+        try:
+            loss, grad, e, f = tensorpot.external_fit(x, tb)
+            phase = "copy_results_to_host"
+            tot_grad += grad.cpu().numpy()
+            tot_loss += float(loss)
+            errors.append((gi, batch_errors(nb, e.cpu().numpy(), f.cpu().numpy())))
+        except Exception:
+            log.exception(
+                "rank=%d pid=%d device=%s phase=%s batch=%d structures=%d atoms=%d pairs=%d "
+                "before_batch=%s at_failure=%s",
+                rank, os.getpid(), dev, phase, gi, tb.n_struct, tb.n_atoms, len(nb["ind_i"]),
+                before, _device_memory(dev),
+            )
+            raise
+        if debug_memory:
+            log.info("rank=%d pid=%d device=%s completed batch=%d structures=%d atoms=%d pairs=%d memory=%s",
+                     rank, os.getpid(), dev, gi, tb.n_struct, tb.n_atoms, len(nb["ind_i"]), _device_memory(dev))
     return tot_loss, tot_grad, errors
 
 
@@ -305,6 +354,7 @@ def _worker_main(fd, rank, device, mem_limit):
         apply_memory_limit(dev, mem_limit)
 
     state = {}
+    first_eval = True
 
     def free():
         state.clear()
@@ -325,6 +375,7 @@ def _worker_main(fd, rank, device, mem_limit):
         try:
             if cmd == "setup":
                 free()
+                first_eval = True
                 p = msg[1]
                 ace = ACE(
                     p["config"],
@@ -334,24 +385,32 @@ def _worker_main(fd, rank, device, mem_limit):
                 )
                 state["tp"] = TorchPotential(ace, loss_specs=p["loss_specs"])
                 state["items"] = [(gi, nb, Batch(nb, device=dev)) for gi, nb in p["items"]]
+                if _xpu_memory_debug(dev):
+                    log.info("rank=%d pid=%d device=%s setup complete batches=%d memory=%s",
+                             rank, os.getpid(), dev, len(state["items"]), _device_memory(dev))
                 reply = ("ok",)
             elif cmd == "eval":
-                reply = ("ok", evaluate_batches(state["tp"], msg[1], state["items"]))
+                reply = ("ok", evaluate_batches(state["tp"], msg[1], state["items"],
+                                                rank=rank, sample_memory=first_eval))
+                first_eval = False
             elif cmd == "release":
                 free()
                 reply = ("ok",)
             else:
                 failure = "unknown command {!r}".format(cmd)
         except Exception as exc:
-            from torchpotential.utils.device import is_oom_error
-
-            failure = "{}: {}".format(type(exc).__name__, exc)
-            if not is_oom_error(exc):
-                failure += "\n" + traceback.format_exc()
-        # outside of the except block, so that the traceback no longer keeps the failed tensors alive
+            # Send formatted text, not the exception object: its frames can retain live tensors.
+            failure = "{}: {}\n{}".format(type(exc).__name__, exc, traceback.format_exc())
+            if cmd != "eval":  # evaluation failures are already logged at the batch boundary
+                log.error("rank=%d pid=%d device=%s command=%s memory=%s\n%s",
+                          rank, os.getpid(), dev, cmd, _device_memory(dev), failure)
+        # Outside of the except block so that the traceback no longer keeps failed tensors alive.
         if failure is not None:
             if cmd in ("setup", "eval"):
-                free()
+                try:
+                    free()
+                except Exception:
+                    log.exception("rank=%d device=%s cleanup after %s failure also failed", rank, dev, cmd)
             reply = ("error", failure)
         conn.send(reply)
     conn.close()
@@ -366,6 +425,12 @@ def _main(argv=None):
     parser.add_argument("--device", required=True)
     parser.add_argument("--mem-limit", type=int, default=0)
     args = parser.parse_args(argv)
+    debug_memory = os.environ.get(ENV_XPU_MEMORY_DEBUG) == "1"
+    logging.basicConfig(level=logging.INFO if debug_memory else logging.WARNING,
+                        format="%(asctime)s [%(levelname)s] %(message)s")
+    if debug_memory:
+        log.info("rank=%d pid=%d device=%s TorchPotential worker source=%s",
+                 args.rank, os.getpid(), args.device, __file__)
     _worker_main(args.fd, args.rank, args.device, args.mem_limit)
 
 
