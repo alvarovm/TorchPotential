@@ -137,7 +137,9 @@ class FitTorchPotential:
         from torchpotential.distributed import evaluate_batches, merge_results
 
         local = [(i, batches[i], self._tbatch(batches[i])) for i in self._local_idx]
-        results = self.pool.evaluate(x, lambda: evaluate_batches(self.tensorpot, x, local))
+        results = self.pool.evaluate(
+            x, lambda: evaluate_batches(self.tensorpot, x, local, sample_memory=self.eval_count == 0)
+        )
         return merge_results(results)
 
     def fit(

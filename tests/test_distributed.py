@@ -1,11 +1,13 @@
 """Multi-device fits: batches spread over worker processes must reproduce the single-process fit."""
 import os
 import signal
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
+import torchpotential.distributed as distributed
 from torchpotential.distributed import DevicePool, WorkerError, merge_results, shard_batches
 from torchpotential.utils import device as device_utils
 from torchpotential.utils.utilities import get_devices, _set_gpu_config
@@ -212,6 +214,74 @@ def test_main_process_failure_does_not_desynchronise_the_pool(pool2):
 def test_oom_text_of_a_worker_is_recognised():
     err = WorkerError("worker rank 1 failed during evaluation: OutOfMemoryError: CUDA out of memory. Tried to allocate")
     assert device_utils.is_oom_error(err)
+
+
+def test_resource_failure_logs_original_traceback_and_batch_context(monkeypatch, caplog):
+    message = "level_zero backend failed: UR_RESULT_ERROR_OUT_OF_RESOURCES"
+
+    def original_failure(*args):
+        raise RuntimeError(message)
+
+    dev = torch.device("xpu:2")
+    tp = SimpleNamespace(device=dev, external_fit=original_failure)
+    tb = SimpleNamespace(n_struct=2, n_atoms=8)
+    memory = iter([{"allocated_bytes": 3}, {"peak_allocated_bytes": 20}])
+    monkeypatch.setenv(distributed.ENV_XPU_MEMORY_DEBUG, "1")
+    monkeypatch.setattr(distributed, "_device_memory", lambda device: next(memory))
+    with pytest.raises(RuntimeError, match=message):
+        distributed.evaluate_batches(tp, None, [(11, {"ind_i": range(24)}, tb)], rank=2, sample_memory=True)
+    assert "device=xpu:2 phase=loss_and_gradient batch=11 structures=2 atoms=8 pairs=24" in caplog.text
+    assert "before_batch={'allocated_bytes': 3} at_failure={'peak_allocated_bytes': 20}" in caplog.text
+    assert "in original_failure" in caplog.text
+
+
+def test_worker_forwards_resource_traceback_even_if_cleanup_fails(monkeypatch, caplog):
+    import gc
+
+    message = "level_zero backend failed: UR_RESULT_ERROR_OUT_OF_RESOURCES"
+    sent = []
+    cmds = iter([("setup", {"config": None, "compute_smoothness": False, "compute_orthogonality": False,
+                            "loss_specs": {}, "items": []}), ("eval", None), ("stop",)])
+    monkeypatch.setattr(distributed, "Connection", lambda fd: SimpleNamespace(
+        send=sent.append, recv=lambda: next(cmds), close=lambda: None,
+    ))
+    monkeypatch.setattr("torchpotential.potentials.ace.ACE", lambda *args, **kwargs: None)
+    monkeypatch.setattr("torchpotential.torchpot.TorchPotential", lambda *args, **kwargs: None)
+    monkeypatch.setattr(device_utils, "set_device", lambda dev: None)
+    monkeypatch.setattr(device_utils, "set_num_threads", lambda count: None)
+
+    def original_failure(*args, **kwargs):
+        raise RuntimeError(message)
+
+    def collect():
+        if len(sent) == 2:  # setup has replied; only failure cleanup raises
+            raise RuntimeError("cleanup failure")
+
+    monkeypatch.setattr(gc, "collect", collect)
+    monkeypatch.setattr(distributed, "evaluate_batches", original_failure)
+    distributed._worker_main(0, 1, "cpu", 0)
+    assert sent[:2] == [("ok", 1), ("ok",)]
+    status, failure = sent[2]
+    assert status == "error"
+    assert message in failure and "in original_failure" in failure
+    assert "cleanup failure" not in failure
+    assert "cleanup failure" in caplog.text
+    assert device_utils.is_oom_error(WorkerError(failure))
+
+
+def test_device_memory_keeps_allocator_counters_if_driver_query_fails(monkeypatch):
+    def failed_query(device):
+        raise RuntimeError("device query failed")
+
+    for name, value in {"memory_allocated": 15, "memory_reserved": 20,
+                        "max_memory_allocated": 25, "max_memory_reserved": 30}.items():
+        monkeypatch.setattr(torch.xpu, name, lambda device, value=value: value)
+    monkeypatch.setattr(torch.xpu, "get_device_properties", lambda device: SimpleNamespace(uuid="test-uuid"))
+    monkeypatch.setattr(torch.xpu, "mem_get_info", failed_query)
+    assert distributed._device_memory(torch.device("xpu:2")) == {
+        "uuid": "test-uuid", "allocated_bytes": 15, "reserved_bytes": 20,
+        "peak_allocated_bytes": 25, "peak_reserved_bytes": 30, "free_total_error": "device query failed",
+    }
 
 
 def test_dead_worker_is_reported_instead_of_hanging():
